@@ -1,2 +1,6 @@
 .venv
+.DS_Store
 data
+.pytest_cache
+
+01_data_acquisition/__pycache__

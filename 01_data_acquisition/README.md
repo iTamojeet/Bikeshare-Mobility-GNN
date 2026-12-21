@@ -17,13 +17,13 @@ Read the printed "raw columns" line for each city. If a schema error is raised, 
 Then the full run:
 
 ```
-python 01_data_acquisition/download_trips.py
-python 01_data_acquisition/build_trips_parquet.py
-python 01_data_acquisition/build_stations.py
-python 01_data_acquisition/download_weather.py
-python 01_data_acquisition/build_calendar.py
-python 01_data_acquisition/inventory.py
-python -m pytest tests -q
+python3 01_data_acquisition/download_trips.py
+python3 01_data_acquisition/build_trips_parquet.py
+python3 01_data_acquisition/build_stations.py
+python3 01_data_acquisition/download_weather.py
+python3 01_data_acquisition/build_calendar.py
+python3 01_data_acquisition/inventory.py
+python3 -m pytest tests -q
 ```
 
 Downloads are resumable (finished, intact files are skipped). Expect several GB of zips for NYC.

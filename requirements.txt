@@ -3,3 +3,5 @@ requests
 holidays
 tqdm
 pytest
+numpy
+scipy
