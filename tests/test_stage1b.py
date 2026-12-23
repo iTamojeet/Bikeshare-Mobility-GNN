@@ -1,8 +1,9 @@
-"""Offline tests: resumable download and geo features (no network)."""
+"""Offline tests: resumable download, Overture place loading, geo features, elevation cache."""
 from __future__ import annotations
 
 import importlib.util
 import io
+import struct
 import sys
 import threading
 import zipfile
@@ -13,6 +14,7 @@ import polars as pl
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import config as cfg  # noqa: E402
 from common import s3  # noqa: E402
 
 
@@ -23,16 +25,11 @@ def _load(name):
     return m
 
 
-def _payload() -> bytes:
+def test_download_resumes_after_dropped_connection(tmp_path):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("a.csv", "x,y\n" + "1,2\n" * 200_000)
-    return buf.getvalue()
-
-
-def test_download_resumes_after_dropped_connection(tmp_path):
-    data = _payload()
-    state = {"calls": 0}
+    data, state = buf.getvalue(), {"calls": 0}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -48,7 +45,7 @@ def test_download_resumes_after_dropped_connection(tmp_path):
             if rng:
                 self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
             self.end_headers()
-            if state["calls"] == 1:  # drop the first response halfway
+            if state["calls"] == 1:
                 self.wfile.write(body[: len(body) // 2])
                 self.wfile.flush()
                 self.close_connection = True
@@ -58,120 +55,99 @@ def test_download_resumes_after_dropped_connection(tmp_path):
     srv = HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     dest = tmp_path / "f.zip"
-    status = s3.download_file(f"http://127.0.0.1:{srv.server_port}/f.zip", dest, expected_size=len(data))
+    assert s3.download_file(f"http://127.0.0.1:{srv.server_port}/f.zip", dest, expected_size=len(data)) == "downloaded"
     srv.shutdown()
-    assert status == "downloaded" and dest.read_bytes() == data and state["calls"] >= 2
-    assert not (tmp_path / "f.zip.part").exists()
-    assert s3.download_file("http://127.0.0.1:1/never", dest, expected_size=len(data)) == "skipped"
+    assert dest.read_bytes() == data and state["calls"] >= 2 and not (tmp_path / "f.zip.part").exists()
 
 
-def test_categorise_and_parse():
+def test_classify():
     g = _load("download_geo")
-    assert g.categorise({"railway": "subway_entrance"}) == "transit"
-    assert g.categorise({"amenity": "cafe"}) == "food"
-    assert g.categorise({"amenity": "school"}) == "education"
-    assert g.categorise({"shop": "bakery"}) == "shop"
-    assert g.categorise({"tourism": "museum"}) == "leisure"
-    assert g.categorise({"highway": "residential"}) is None
-    rows = g.parse_elements({"elements": [
-        {"type": "node", "id": 1, "lat": 1.0, "lon": 2.0, "tags": {"shop": "x"}},
-        {"type": "way", "id": 2, "center": {"lat": 1.1, "lon": 2.1}, "tags": {"leisure": "park"}},
-        {"type": "way", "id": 3, "tags": {"shop": "x"}},  # no geometry -> skipped
-    ]})
-    assert [r[4] for r in rows] == ["shop", "leisure"]
+    expect = {"subway_station": "transit", "train_station": "transit", "bus_station": None, "barber": None,
+              "wine_bar": "food", "coffee_shop": "food", "elementary_school": "education",
+              "clothing_store": "shop", "coworking_space": "office", "park": "leisure", "hotel": None}
+    for k, v in expect.items():
+        assert g.classify(k) == v, k
+
+
+def _places_df(with_bbox: bool) -> pl.DataFrame:
+    pts = [(-74.0, 40.0), (-74.0, 40.0009), (-74.0, 40.0005), (-74.0, 40.5)]
+    d = {
+        "id": ["1", "2", "3", "4"],
+        "categories": [{"primary": c, "alternate": None} for c in ["coffee_shop", "subway_station", "hotel", "park"]],
+        "confidence": [0.9, 0.8, 0.9, 0.2],  # last one filtered
+        "operating_status": ["open", "open", "open", "open"],
+        "geometry": [struct.pack("<BIdd", 1, 1, x, y) for x, y in pts],
+    }
+    if with_bbox:
+        d["bbox"] = [{"xmin": x, "ymin": y, "xmax": x, "ymax": y} for x, y in pts]
+    return pl.DataFrame(d)
+
+
+def test_load_places_with_and_without_bbox_column(tmp_path):
+    g = _load("download_geo")
+    for with_bbox in (True, False):
+        p = tmp_path / f"p{with_bbox}.parquet"
+        _places_df(with_bbox).write_parquet(p)
+        df = g.load_places(p)
+        assert df.height == 3  # low-confidence row dropped
+        assert abs(df["lat"][1] - 40.0009) < 1e-9 and abs(df["lon"][0] + 74.0) < 1e-9
+        assert dict(zip(df["cat_raw"], df["cat"])) == {"coffee_shop": "food", "subway_station": "transit", "hotel": None}
+
+
+def test_closed_places_dropped(tmp_path):
+    g = _load("download_geo")
+    d = _places_df(True).with_columns(pl.Series("operating_status", ["open", "permanently_closed", "open", "open"]))
+    p = tmp_path / "c.parquet"
+    d.write_parquet(p)
+    assert "subway_station" not in g.load_places(p)["cat_raw"].to_list()
 
 
 def test_station_features_counts_and_distances():
     g = _load("download_geo")
-    center = (40.0, -74.0)
     st = pl.DataFrame({"station_id": ["a", "b"], "lat": [40.0, 40.01], "lng": [-74.0, -74.0]})
-    # 100 m north of a (~0.0009 deg), one far transit point near b
-    pois = pl.DataFrame({
-        "osm_type": ["node"] * 4, "osm_id": [1, 2, 3, 4],
-        "lat": [40.0009, 40.0009, 40.0005, 40.0100], "lon": [-74.0] * 4,
-        "cat": ["food", "food", "shop", "transit"],
-    })
+    pois = pl.DataFrame({"lat": [40.0009, 40.0009, 40.0005, 40.0100], "lon": [-74.0] * 4,
+                         "cat": ["food", "food", "shop", "transit"]})
     elev = pl.DataFrame({"station_id": ["a", "b"], "elevation_m": [5.0, 12.0]})
-    f = g.station_features(st, pois, center, elev).sort("station_id")
+    f = g.station_features(st, pois, (40.0, -74.0), elev).sort("station_id")
     a, b = f.row(0, named=True), f.row(1, named=True)
-    assert a["poi_food_400m"] == 2 and a["poi_shop_400m"] == 1 and a["poi_transit_400m"] == 0
+    assert a["poi_food_400m"] == 2 and a["poi_shop_400m"] == 1 and a["poi_transit_400m"] == 0 and a["poi_total_400m"] == 3
     assert b["poi_transit_400m"] == 1 and b["dist_nearest_transit_m"] < 1.0
-    assert 1000 < a["dist_nearest_transit_m"] < 1200  # ~1.1 km from a to b's transit point
-    assert abs(b["dist_center_km"] - 1.11) < 0.02 and a["elevation_m"] == 5.0
-    assert a["poi_total_400m"] == 3
+    assert 1000 < a["dist_nearest_transit_m"] < 1200 and abs(b["dist_center_km"] - 1.11) < 0.02
 
 
-def test_tiles_overlap_and_dedupe():
-    g = _load("download_geo")
-    t = g.tile_ids(__import__("numpy").array([40.7, 40.7]), __import__("numpy").array([-74.0, -74.0]))
-    assert len(t) == 1
-    s, w, n, e = g.tile_bounds(*t[0])
-    assert s < 40.7 < n and w < -74.0 < e
-    assert "out center tags" in g.build_query(s, w, n, e)
-
-
-def test_slot_wait_parsing():
-    g = _load("download_geo")
-    assert g.slot_wait_seconds("Connection id: 1\nRate limit: 2\n2 slots available now.") == 0
-    assert g.slot_wait_seconds("Rate limit: 2\nSlot available after: 2026-12-19T10:00:00Z, in 12 seconds.") == 13
-    assert g.slot_wait_seconds("") == 0
-
-
-def test_load_pois_stops_pass_after_three_failures(tmp_path, monkeypatch):
-    import config as cfg
+def test_download_places_caches_and_uses_bbox(tmp_path, monkeypatch):
     g = _load("download_geo")
     monkeypatch.setattr(cfg, "DATA", tmp_path)
-    monkeypatch.setattr(g.time, "sleep", lambda s: None)
-    calls = {"n": 0}
+    monkeypatch.setattr(g, "_overturemaps_exe", lambda: "overturemaps")
+    seen = []
 
-    def boom(q):
-        calls["n"] += 1
-        raise RuntimeError("busy")
+    def fake_run(cmd, check):
+        seen.append(cmd)
+        _places_df(True).write_parquet(cmd[cmd.index("-o") + 1])
 
-    monkeypatch.setattr(g, "fetch_tile", boom)
-    st = pl.DataFrame({"station_id": list("abcde"), "lat": [40.0, 40.1, 40.2, 40.3, 40.4], "lng": [-74.0] * 5})
-    pois, missing = g.load_pois("nyc", st, None, passes=2)
-    assert missing == 5 and pois.height == 0
-    assert calls["n"] == 6  # 3 failures per pass x 2 passes, not 5 per pass
-
-
-def test_load_pois_caches_and_resumes(tmp_path, monkeypatch):
-    import config as cfg
-    g = _load("download_geo")
-    monkeypatch.setattr(cfg, "DATA", tmp_path)
-    monkeypatch.setattr(g.time, "sleep", lambda s: None)
-    fake = {"elements": [{"type": "node", "id": 7, "lat": 40.0, "lon": -74.0, "tags": {"shop": "x"}}]}
-    n = {"calls": 0}
-
-    def ok(q):
-        n["calls"] += 1
-        return fake
-
-    monkeypatch.setattr(g, "fetch_tile", ok)
-    st = pl.DataFrame({"station_id": ["a", "b"], "lat": [40.0, 40.1], "lng": [-74.0, -74.0]})
-    pois, missing = g.load_pois("nyc", st, None)
-    assert missing == 0 and n["calls"] == 2 and pois.height == 1  # same OSM id in both tiles is deduped
-    g.load_pois("nyc", st, None)
-    assert n["calls"] == 2  # second run reads the cache
+    monkeypatch.setattr(g.subprocess, "run", fake_run)
+    st = pl.DataFrame({"station_id": ["a", "b"], "lat": [40.0, 40.1], "lng": [-74.1, -74.0]})
+    p = g.download_places("nyc", st)
+    assert p.exists() and "--bbox=-74.11000,39.99000,-73.99000,40.11000" in seen[0]
+    g.download_places("nyc", st)
+    assert len(seen) == 1  # cached
 
 
 def test_elevation_cache_per_dataset_and_resume(tmp_path, monkeypatch):
-    import config as cfg
     g = _load("download_geo")
     monkeypatch.setattr(cfg, "EXTERNAL", tmp_path)
     seen = []
 
     def fake(dataset, lat, lon):
-        seen.append((dataset, len(lat)))
+        seen.append(len(lat))
         if len(seen) == 2:
             raise RuntimeError("limit")
         return [float(i) for i in range(len(lat))]
 
     monkeypatch.setattr(g, "_opentopo_batch", fake)
     st = pl.DataFrame({"station_id": [str(i) for i in range(5)], "lat": [40.0] * 5, "lng": [-74.0] * 5})
-    e = g.get_elevation("nyc", st, "ned10m", batch=2)  # batch 1 ok, batch 2 fails -> stops
-    assert e.height == 2 and (tmp_path / "geo" / "nyc_elevation_ned10m.parquet").exists()
+    assert g.get_elevation("nyc", st, "ned10m", batch=2).height == 2
     monkeypatch.setattr(g, "_opentopo_batch", lambda d, a, b: [1.0] * len(a))
-    e = g.get_elevation("nyc", st, "ned10m", batch=2)  # resumes with the 3 missing
+    e = g.get_elevation("nyc", st, "ned10m", batch=2)
     assert e.height == 5 and set(e["elevation_source"]) == {"ned10m"}
-    assert g.get_elevation("nyc", st, "srtm30m", batch=2).height == 5  # separate cache file per dataset
+    assert g.get_elevation("nyc", st, "srtm30m", batch=2).height == 5

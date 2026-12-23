@@ -3,4 +3,8 @@
 data
 .pytest_cache
 
+common/__pycache__
+
 01_data_acquisition/__pycache__
+02_preprocessing_and_graphs/__pycache__
+tests/__pycache__

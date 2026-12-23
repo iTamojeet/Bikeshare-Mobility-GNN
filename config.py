@@ -89,3 +89,17 @@ def select_months(arg: str | None) -> list[str]:
     if bad:
         raise SystemExit(f"Month(s) {bad} outside study window {MONTHS[0]}..{MONTHS[-1]}")
     return months
+
+# ---- Stage 2 ----
+PROCESSED = DATA / "processed"
+TRAIN_END = datetime(2025, 7, 1)  # train: [WINDOW_START, TRAIN_END)
+VAL_END = datetime(2025, 9, 1)  # val: [TRAIN_END, VAL_END); test: [VAL_END, WINDOW_END_EXCL)
+MIN_ACTIVE_DAYS_TRAIN = 180  # station needs trips on at least this many training days
+MIN_ACTIVE_DAYS_TEST = 30  # ... and on at least this many test days
+OUTAGE_DAYS = 14  # a run of this many empty days inside a station's life is an outage, not demand
+BLOCK_M = 2000.0  # spatial block size for the held-out stations
+HOLDOUT_FRAC = 0.2
+SEED = 42
+GRAPH_SIGMA_M = 1000.0
+GRAPH_MIN_WEIGHT = 0.1
+GRAPH_K = 8

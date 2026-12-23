@@ -1,25 +1,25 @@
 """Stage 1b: station-level geographic covariates.
 
 For every station in data/interim/stations/<city>.parquet:
-  elevation_m                 OpenTopoData public API: USGS NED 10 m (fallback SRTM 30 m). One dataset per run,
-                              so every station in every city uses the same elevation model.
+  elevation_m                 OpenTopoData public API: USGS NED 10 m (fallback SRTM 30 m), one dataset per run
   dist_center_km              straight-line distance to the city-centre point in config.py
-  poi_<cat>_400m              OpenStreetMap POI counts within 400 m (Overpass API), cat in
+  poi_<cat>_400m              Overture Maps places within 400 m, cat in
                               transit, education, food, shop, office, leisure; plus poi_total_400m
-  dist_nearest_transit_m      distance to the nearest rail/subway/tram station or entrance
+  dist_nearest_transit_m      distance to the nearest rail/subway/tram station place
 
-Overpass responses are cached per tile (data/raw/osm/<city>/), elevations per city and dataset, so reruns
-only fetch what is missing.
+Places come from Overture Maps (GeoParquet on S3) via the official `overturemaps` CLI: one bbox download
+per city, no rate-limited API. Downloads are cached in data/raw/overture/, elevations per city and dataset.
 Output: data/external/geo/<city>_station_features.parquet (written only when a city is complete)
 
-Usage: python 01_data_acquisition/download_geo.py [--cities nyc,dc] [--max-tiles N]
+Usage: python 01_data_acquisition/download_geo.py [--cities nyc,dc]
 """
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import re
+import shutil
+import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -33,172 +33,104 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config as cfg  # noqa: E402
 from common.s3 import HEADERS  # noqa: E402
 
-OVERPASS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-]
 ELEVATION_API = "https://api.opentopodata.org/v1"
-ELEVATION_DATASETS = ["ned10m", "srtm30m"]  # tried in order; the first reachable one is used for the whole run
-TILE_DEG, PAD_DEG, RADIUS_M = 0.03, 0.005, 400.0
+ELEVATION_DATASETS = ["ned10m", "srtm30m"]  # first reachable one is used for the whole run
+PAD_DEG, RADIUS_M, MIN_CONFIDENCE = 0.01, 400.0, 0.5
 CATS = ["transit", "education", "food", "shop", "office", "leisure"]
 
-FOOD = {"restaurant", "cafe", "fast_food", "bar", "pub", "food_court", "ice_cream"}
-EDU = {"school", "college", "university", "kindergarten", "library"}
-LEISURE = {"park", "garden", "playground", "pitch", "sports_centre", "fitness_centre", "recreation_ground", "dog_park"}
-TOURISM = {"attraction", "museum", "gallery", "viewpoint", "zoo", "theme_park"}
-TRANSIT_RAIL = {"station", "subway_entrance", "tram_stop", "halt"}
+# Overture category names are snake_case; match on whole tokens (so "bar" never matches "barber").
+TOKENS = {
+    "transit": {"subway", "metro", "tram", "railway", "train", "light_rail"},
+    "education": {"school", "college", "university", "library", "kindergarten", "preschool"},
+    "food": {"restaurant", "cafe", "coffee", "bar", "pub", "fast", "food", "bakery", "pizza", "diner", "bistro"},
+    "shop": {"store", "shop", "shopping", "market", "supermarket", "mall", "boutique"},
+    "office": {"office", "coworking"},
+    "leisure": {"park", "garden", "playground", "gym", "fitness", "museum", "gallery", "zoo", "stadium", "recreation"},
+}
+TRANSIT_EXCLUDE = {"bus", "taxi", "airport", "station_wagon"}  # bus stops are not rail transit here
 
 
-def categorise(tags: dict) -> str | None:
-    if tags.get("railway") in TRANSIT_RAIL or tags.get("public_transport") == "station":
+def classify(category: str | None) -> str | None:
+    if not category:
+        return None
+    toks = set(category.lower().split("_"))
+    if "light" in toks and "rail" in toks:
+        toks.add("light_rail")
+    if toks & TRANSIT_EXCLUDE and not toks & {"subway", "metro", "tram", "light_rail"}:
+        return None
+    if {"station"} & toks and toks & {"subway", "metro", "train", "railway", "light_rail", "tram"}:
         return "transit"
-    if tags.get("amenity") in EDU:
-        return "education"
-    if tags.get("amenity") in FOOD:
-        return "food"
-    if "shop" in tags:
-        return "shop"
-    if "office" in tags:
-        return "office"
-    if tags.get("leisure") in LEISURE or tags.get("tourism") in TOURISM:
-        return "leisure"
+    if toks & {"subway", "metro", "tram", "light_rail"} and "station" in toks:
+        return "transit"
+    for cat in ("education", "food", "shop", "office", "leisure"):  # transit handled above
+        if toks & TOKENS[cat]:
+            return cat
     return None
 
 
-def build_query(s: float, w: float, n: float, e: float) -> str:
-    bb = f"({s:.5f},{w:.5f},{n:.5f},{e:.5f})"
-    return (
-        "[out:json][timeout:180][maxsize:1073741824];("
-        f'nwr["amenity"~"^({"|".join(sorted(FOOD | EDU))})$"]{bb};'
-        f'nwr["shop"]{bb};nwr["office"]{bb};'
-        f'nwr["leisure"~"^({"|".join(sorted(LEISURE))})$"]{bb};'
-        f'nwr["tourism"~"^({"|".join(sorted(TOURISM))})$"]{bb};'
-        f'nwr["railway"~"^({"|".join(sorted(TRANSIT_RAIL))})$"]{bb};'
-        f'nwr["public_transport"="station"]{bb};'
-        ");out center tags;"
-    )
+def _overturemaps_exe() -> str:
+    exe = shutil.which("overturemaps") or str(Path(sys.executable).with_name("overturemaps"))
+    if not Path(exe).exists():
+        raise SystemExit("overturemaps CLI not found. Run: pip install overturemaps")
+    return exe
 
 
-def tile_ids(lat: np.ndarray, lon: np.ndarray) -> list[tuple[int, int]]:
-    return sorted({(int(math.floor(a / TILE_DEG)), int(math.floor(b / TILE_DEG))) for a, b in zip(lat, lon)})
-
-
-def tile_bounds(i: int, j: int) -> tuple[float, float, float, float]:
-    return (i * TILE_DEG - PAD_DEG, j * TILE_DEG - PAD_DEG, (i + 1) * TILE_DEG + PAD_DEG, (j + 1) * TILE_DEG + PAD_DEG)
-
-
-ATTEMPT_HOSTS = [0, 1, 0, 2, 0, 1]  # main server first, mirrors as alternates
-SLOT_RX = re.compile(r"in (\d+) seconds")
-MAX_CONSECUTIVE_FAILS = 3
-
-
-def slot_wait_seconds(status_text: str) -> int:
-    """Seconds until the Overpass server has a free query slot (0 = free now / unknown)."""
-    if "slot available now" in status_text or "slots available now" in status_text:
-        return 0
-    m = SLOT_RX.search(status_text)
-    return int(m.group(1)) + 1 if m else 0
-
-
-def wait_for_slot(url: str) -> None:
-    try:
-        txt = requests.get(url.rsplit("/api/", 1)[0] + "/api/status", headers=HEADERS, timeout=15).text
-    except requests.RequestException:
-        return
-    wait = slot_wait_seconds(txt)
-    if wait:
-        time.sleep(min(wait, 120))
-
-
-def fetch_tile(query: str, retries: int = len(ATTEMPT_HOSTS)) -> dict:
-    last = None
-    for attempt in range(retries):
-        url = OVERPASS[ATTEMPT_HOSTS[attempt] % len(OVERPASS)]
-        host = url.split("/")[2]
+def download_places(city: str, st: pl.DataFrame, attempts: int = 3) -> Path:
+    out = cfg.DATA / "raw" / "overture" / f"{city}_places.parquet"
+    if out.exists():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    w, e = st["lng"].min() - PAD_DEG, st["lng"].max() + PAD_DEG
+    s, n = st["lat"].min() - PAD_DEG, st["lat"].max() + PAD_DEG
+    tmp = out.with_name(out.stem + ".part.parquet")
+    cmd = [_overturemaps_exe(), "download", f"--bbox={w:.5f},{s:.5f},{e:.5f},{n:.5f}",
+           "-f", "geoparquet", "--type=place", "-o", str(tmp)]
+    for k in range(1, attempts + 1):
+        print(f"  [{city}] downloading Overture places (attempt {k}/{attempts}); this can take a few minutes")
         try:
-            wait_for_slot(url)
-            r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=(30, 150))
-            if r.status_code in (429, 502, 503, 504):
-                raise RuntimeError(f"{host} busy (HTTP {r.status_code})")
-            r.raise_for_status()
-            try:
-                data = r.json()
-            except ValueError:
-                raise RuntimeError(f"{host} returned an HTML error page")
-            remark = str(data.get("remark", ""))
-            if "runtime error" in remark or "timed out" in remark:
-                raise RuntimeError(f"{host}: {remark[:60]}")
-            return data
-        except (requests.RequestException, RuntimeError) as e:
-            last = e
-            if attempt < retries - 1:
-                time.sleep(min(15 * (attempt + 1), 90))
-    raise RuntimeError(f"gave up after {retries} attempts (last: {last})")
+            subprocess.run(cmd, check=True)
+            tmp.replace(out)
+            return out
+        except (subprocess.CalledProcessError, OSError) as e_:
+            print(f"    failed: {e_}")
+            tmp.unlink(missing_ok=True)
+            time.sleep(15 * k)
+    raise RuntimeError(f"Overture download failed for {city}")
 
 
-def parse_elements(data: dict) -> list[tuple]:
-    rows = []
-    for el in data.get("elements", []):
-        if "lat" in el:
-            lat, lon = el["lat"], el["lon"]
-        elif "center" in el:
-            lat, lon = el["center"]["lat"], el["center"]["lon"]
-        else:
-            continue
-        cat = categorise(el.get("tags", {}))
-        if cat:
-            rows.append((el["type"], int(el["id"]), float(lat), float(lon), cat))
-    return rows
+def _wkb_xy(geoms: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+    xs, ys = np.empty(len(geoms)), np.empty(len(geoms))
+    for i, g in enumerate(geoms):
+        x, y = struct.unpack_from("<dd" if g[0] == 1 else ">dd", g, 5)
+        xs[i], ys[i] = x, y
+    return xs, ys
 
 
-def load_pois(city: str, st: pl.DataFrame, max_tiles: int | None, passes: int = 3) -> tuple[pl.DataFrame, int]:
-    """Download (or read cached) tiles. Returns (pois, n_tiles_still_missing).
-
-    A pass stops early after MAX_CONSECUTIVE_FAILS failed tiles in a row (server overloaded) instead of
-    grinding through every tile; finished tiles stay cached, so rerunning the script resumes.
-    """
-    cache = cfg.DATA / "raw" / "osm" / city
-    cache.mkdir(parents=True, exist_ok=True)
-    tiles = tile_ids(st["lat"].to_numpy(), st["lng"].to_numpy())
-    if max_tiles:
-        tiles = tiles[:max_tiles]
-
-    def path(t: tuple[int, int]) -> Path:
-        return cache / f"tile_{t[0]}_{t[1]}.json"
-
-    for n in range(1, passes + 1):
-        todo = [t for t in tiles if not path(t).exists()]
-        print(f"  [{city}] pass {n}: {len(tiles) - len(todo)}/{len(tiles)} tiles cached, {len(todo)} to fetch")
-        if not todo:
-            break
-        fails = 0
-        for k, t in enumerate(todo, 1):
-            try:
-                data = fetch_tile(build_query(*tile_bounds(*t)))
-            except RuntimeError as e:
-                fails += 1
-                print(f"    tile {k}/{len(todo)} failed: {e}")
-                if fails >= MAX_CONSECUTIVE_FAILS:
-                    print(f"    {fails} failures in a row: Overpass looks overloaded, pausing this pass")
-                    break
-                continue
-            fails = 0
-            path(t).write_text(json.dumps(data))
-            print(f"    tile {k}/{len(todo)} ok")
-            time.sleep(3)
-        if n < passes and any(not path(t).exists() for t in tiles):
-            wait = 120 * n
-            print(f"  waiting {wait} s before retrying the failed tiles")
-            time.sleep(wait)
-    rows, missing = [], 0
-    for t in tiles:
-        if path(t).exists():
-            rows += parse_elements(json.loads(path(t).read_text()))
-        else:
-            missing += 1
-    df = pl.DataFrame(rows, schema=["osm_type", "osm_id", "lat", "lon", "cat"], orient="row")
-    return df.unique(subset=["osm_type", "osm_id"]), missing  # tiles overlap by PAD_DEG
+def load_places(path: Path) -> pl.DataFrame:
+    """Overture places -> DataFrame[lat, lon, cat_raw, cat], quality-filtered."""
+    df = pl.read_parquet(path)
+    cols = set(df.columns)
+    if "categories" in cols:
+        raw = pl.col("categories").struct.field("primary")
+    elif "taxonomy" in cols:
+        raw = pl.col("taxonomy").struct.field("primary")
+    else:
+        raise RuntimeError(f"No category column in {path.name}. Columns: {sorted(cols)}")
+    if "bbox" in cols:
+        lon, lat = df["bbox"].struct.field("xmin"), df["bbox"].struct.field("ymin")
+    else:
+        xs, ys = _wkb_xy(df["geometry"].to_list())
+        lon, lat = pl.Series(xs), pl.Series(ys)
+    out = pl.DataFrame({"lat": lat.cast(pl.Float64), "lon": lon.cast(pl.Float64), "cat_raw": df.select(raw).to_series()})
+    mask = pl.Series(np.ones(df.height, dtype=bool))
+    if "confidence" in cols:
+        mask &= (df["confidence"].fill_null(0.0) >= MIN_CONFIDENCE)
+    if "operating_status" in cols:
+        mask &= ~df["operating_status"].fill_null("").str.contains("closed")
+    out = out.filter(mask).filter(pl.col("cat_raw").is_not_null())
+    uniq = out["cat_raw"].unique().to_list()
+    mapping = pl.DataFrame({"cat_raw": uniq, "cat": [classify(u) for u in uniq]}, schema={"cat_raw": pl.String, "cat": pl.String})
+    return out.join(mapping, on="cat_raw", how="left")
 
 
 def _probe_dataset(dataset: str, lat: float, lon: float) -> bool:
@@ -296,7 +228,6 @@ def station_features(st: pl.DataFrame, pois: pl.DataFrame, center: tuple[float, 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cities")
-    ap.add_argument("--max-tiles", type=int, help="debug: only the first N tiles per city")
     args = ap.parse_args()
     out_dir = cfg.EXTERNAL / "geo"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -313,24 +244,31 @@ def main() -> int:
         st = pl.read_parquet(f).select("station_id", "lat", "lng")
         elev = get_elevation(city, st, dataset) if dataset else empty_elev
         n_no_elev = st.height - st.join(elev.select("station_id"), on="station_id", how="semi").height
-        pois, missing = load_pois(city, st, args.max_tiles)
         problems = []
-        if missing:
-            problems.append(f"{missing} OSM tile(s) missing")
+        try:
+            places = load_places(download_places(city, st))
+        except RuntimeError as e:
+            problems.append(str(e))
+            places = None
         if n_no_elev:
             problems.append(f"{n_no_elev} stations without fetched elevation")
         if problems:
             incomplete.append((city, "; ".join(problems)))
             print(f"[{city}] INCOMPLETE: {'; '.join(problems)}; features not written yet")
             continue
-        print(f"[{city}] stations={st.height:,} pois={pois.height:,} by_cat={dict(pois['cat'].value_counts().iter_rows())}")
+        pois = places.filter(pl.col("cat").is_not_null())
+        top_unmatched = places.filter(pl.col("cat").is_null())["cat_raw"].value_counts(sort=True).head(8)
+        print(f"[{city}] stations={st.height:,} places={places.height:,} classified={pois.height:,} "
+              f"by_cat={dict(pois['cat'].value_counts().iter_rows())}")
+        print(f"[{city}] most common unclassified categories: {dict(top_unmatched.iter_rows())}")
         feats = station_features(st, pois, cfg.CITIES[city]["center"], elev)
         feats.write_parquet(out_dir / f"{city}_station_features.parquet")
         print(f"[{city}] features written; zero POIs within 400 m: {int((feats['poi_total_400m'] == 0).sum())}; "
-              f"elevation null (no data at point): {int(feats['elevation_m'].null_count())}")
+              f"no transit place within 400 m: {int((feats['poi_transit_400m'] == 0).sum())}; "
+              f"elevation null: {int(feats['elevation_m'].null_count())}")
     if incomplete:
         print("\nNot finished: " + ", ".join(f"{c} ({n})" for c, n in incomplete)
-              + "\nRun the same command again; finished tiles and elevations are cached and only the missing ones are fetched.")
+              + "\nRun the same command again; finished downloads are cached.")
         return 1
     print("\nAll cities done.")
     return 0
