@@ -9,6 +9,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import polars as pl
 
+import re
+from scipy.spatial import cKDTree
+
 
 # ---------- cleaning and aggregation ----------
 def clean_month(df: pl.DataFrame, ym: str, ws: datetime, we: datetime) -> tuple[pl.DataFrame, dict]:
@@ -141,6 +144,61 @@ def train_stats(counts: np.ndarray, valid: np.ndarray, train_end_idx: int, exclu
     return {"count_mean": mean.tolist(), "count_std": np.sqrt(np.maximum(ss / max(n, 1) - mean ** 2, 0)).tolist(),
             "n_cells": int(n)}
 
+
+# ---------- station identity resolution ----------
+def _norm_name(x: str | None) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (x or "").lower())).strip()
+
+
+def resolve_station_ids(st: pl.DataFrame, same_name_m: float = 100.0, replace_m: float = 30.0,
+                        same_name_overlap_days: int = 45, replace_overlap_days: int = 14) -> pl.DataFrame:
+    """Map station IDs that are the same physical station (operator re-issued the ID or renamed it) to one canonical ID.
+
+    Rule `same_name`: identical normalised name, within same_name_m, activity periods overlap <= same_name_overlap_days.
+    Rule `replacement`: within replace_m (any name), activity periods overlap <= replace_overlap_days.
+    A merge is refused if it would put two stations that were both active at the same time in one group.
+    Canonical ID = the member with the most trips. st needs: station_id, name, lat, lng, first_seen, last_seen, n_start, n_end.
+    """
+    n = st.height
+    ids, names = st["station_id"].to_list(), [_norm_name(x) for x in st["name"].to_list()]
+    first, last = st["first_seen"].to_list(), st["last_seen"].to_list()
+    trips = (st["n_start"] + st["n_end"]).to_list()
+    lat0, lon0 = float(st["lat"].mean()), float(st["lng"].mean())
+    xy = to_xy(st["lat"].to_numpy(), st["lng"].to_numpy(), (lat0, lon0))
+
+    def overlap(i: int, j: int) -> float:
+        if None in (first[i], last[i], first[j], last[j]):
+            return 1e9
+        return max(0.0, (min(last[i], last[j]) - max(first[i], first[j])).total_seconds() / 86400)
+
+    cands = []
+    if n > 1:
+        for i, j in cKDTree(xy).query_pairs(same_name_m):
+            d, ov = float(np.hypot(*(xy[i] - xy[j]))), overlap(i, j)
+            if names[i] and names[i] == names[j] and ov <= same_name_overlap_days:
+                cands.append((d, i, j, "same_name"))
+            elif d <= replace_m and ov <= replace_overlap_days:
+                cands.append((d, i, j, "replacement"))
+    cands.sort()
+    group, members, rule_of = list(range(n)), {i: [i] for i in range(n)}, {}
+    for _, i, j, rule in cands:
+        gi, gj = group[i], group[j]
+        if gi == gj:
+            continue
+        if any(overlap(a, b) > same_name_overlap_days for a in members[gi] for b in members[gj]):
+            continue
+        for m in members[gj]:
+            group[m] = gi
+        members[gi] += members.pop(gj)
+        for m in members[gi]:
+            rule_of.setdefault(m, rule)
+    canon = {}
+    for g, ms in members.items():
+        c = max(ms, key=lambda m: (trips[m], ids[m]))
+        for m in ms:
+            canon[m] = c
+    return pl.DataFrame({"station_id": ids, "canonical_id": [ids[canon[i]] for i in range(n)],
+                         "rule": [rule_of.get(i, "") if canon[i] != i else "" for i in range(n)]})
 
 # ---------- graphs (dense N x N float32, symmetric, zero diagonal) ----------
 def pairwise_dist(xy: np.ndarray) -> np.ndarray:

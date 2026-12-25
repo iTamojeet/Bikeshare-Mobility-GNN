@@ -69,8 +69,14 @@ def build_city(city: str) -> None:
     counts = mob.build_dense(sparse, ids, ws, T)
     daily = counts.reshape(T // 24, 24, len(ids), 2).sum(axis=(1, 3))  # (D, N) trips per station-day
     d_tr, d_va = tr_end // 24, va_end // 24
-    keep = ((daily[:d_tr] > 0).sum(0) >= cfg.MIN_ACTIVE_DAYS_TRAIN) & ((daily[d_va:] > 0).sum(0) >= cfg.MIN_ACTIVE_DAYS_TEST)
+    ok_train = (daily[:d_tr] > 0).sum(0) >= cfg.MIN_ACTIVE_DAYS_TRAIN
+    ok_test = (daily[d_va:] > 0).sum(0) >= cfg.MIN_ACTIVE_DAYS_TEST
+    keep = ok_train & ok_test
     sel["n_dropped_inactive"] = int((~keep).sum())
+    print(f"[{city}] funnel: {sel['n_stations_total']:,} stations -> {sel['n_after_flag_filter']:,} unflagged -> {len(ids):,} with trips "
+          f"-> active in train {int(ok_train.sum()):,}, active in test {int(ok_test.sum()):,}, both {int(keep.sum()):,}")
+    if not keep.any():
+        raise SystemExit(f"[{city}] no stations survive the activity filter; see the funnel above")
     counts, daily = counts[:, keep, :], daily[:, keep]
     nodes = cand.filter(pl.Series(keep))
     N = nodes.height

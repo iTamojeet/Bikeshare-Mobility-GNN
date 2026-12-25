@@ -109,6 +109,30 @@ def test_graphs_properties():
     assert all(mob.graph_knn(D, 5)[i, nn[i]] > 0 for i in range(40))
 
 
+def _stn(rows):
+    return pl.DataFrame(rows, schema={"station_id": pl.String, "name": pl.String, "lat": pl.Float64, "lng": pl.Float64,
+                                      "first_seen": pl.Datetime("us"), "last_seen": pl.Datetime("us"),
+                                      "n_start": pl.Int64, "n_end": pl.Int64}, orient="row")
+
+
+def test_resolve_station_ids():
+    d = datetime
+    rows = [
+        ("old1", "Clark St & Elm St", 41.9000, -87.6310, d(2024, 1, 1), d(2024, 12, 31), 900, 900),
+        ("new1", "Clark St & Elm St ", 41.9001, -87.6310, d(2025, 1, 2), d(2025, 12, 31), 1500, 1500),   # re-issued ID
+        ("old2", "Renamed Old", 41.9500, -87.6500, d(2024, 1, 1), d(2024, 11, 30), 500, 500),
+        ("new2", "Renamed New", 41.95005, -87.6500, d(2024, 12, 5), d(2025, 12, 31), 400, 400),          # replacement, other name
+        ("twin", "Adjacent Dock", 41.9000, -87.6309, d(2024, 1, 1), d(2025, 12, 31), 100, 100),          # same spot, active at once
+        ("far", "Clark St & Elm St", 41.9500, -87.7500, d(2025, 1, 2), d(2025, 12, 31), 10, 10),         # same name, 8 km away
+    ]
+    m = mob.resolve_station_ids(_stn(rows))
+    c = dict(zip(m["station_id"], m["canonical_id"]))
+    assert c["old1"] == c["new1"] == "new1" and c["old2"] == c["new2"] == "old2"
+    assert c["twin"] == "twin" and c["far"] == "far"
+    assert dict(zip(m["station_id"], m["rule"]))["old1"] == "same_name"
+    assert dict(zip(m["station_id"], m["rule"]))["new2"] == "replacement"
+
+
 def test_flow_graph_excludes_ineligible_and_uses_given_flows():
     src, dst, cnt = np.array([0, 1, 2, 0]), np.array([1, 0, 3, 3]), np.array([10, 5, 100, 7])
     elig = np.array([True, True, False, True])  # node 2 held out
@@ -125,11 +149,18 @@ def _make_project(tmp_path, monkeypatch):
     lat0, lon0 = cfg.CITIES[city]["center"]
     pos = {s: (lat0 + 0.004 * (i // 4), lon0 + 0.005 * (i % 4)) for i, s in enumerate(good)}
     pos.update({"T1": (lat0, lon0), "M1": (lat0 + 0.001, lon0), "I1": (lat0 + 0.002, lon0 + 0.001)})
-    ids = list(pos)
     cfg.INTERIM_STATIONS.mkdir(parents=True)
-    pl.DataFrame({"station_id": ids, "name": ["Depot Test" if s == "T1" else s for s in ids],
+    pos["S11b"] = (pos["S11"][0] + 0.00001, pos["S11"][1])  # same physical station, new ID from 2025-04
+    ids = list(pos)
+    reissue = datetime(2025, 4, 1)
+    names = ["Depot Test" if s == "T1" else ("S11" if s == "S11b" else s) for s in ids]
+    first = [reissue if s == "S11b" else WS for s in ids]
+    last = [reissue - timedelta(hours=1) if s == "S11" else WE - timedelta(hours=1) for s in ids]
+    pl.DataFrame({"station_id": ids, "name": names,
                   "test_like": [s == "T1" for s in ids], "multi_location": [s == "M1" for s in ids],
-                  "lat": [pos[s][0] for s in ids], "lng": [pos[s][1] for s in ids]}).write_parquet(cfg.INTERIM_STATIONS / f"{city}.parquet")
+                  "lat": [pos[s][0] for s in ids], "lng": [pos[s][1] for s in ids],
+                  "first_seen": first, "last_seen": last, "n_start": [1000] * len(ids), "n_end": [1000] * len(ids)}
+                 ).write_parquet(cfg.INTERIM_STATIONS / f"{city}.parquet")
     geo = {"station_id": ids, "lat": [pos[s][0] for s in ids], "lng": [pos[s][1] for s in ids],
            "dist_center_km": rng.uniform(0, 3, len(ids)), "elevation_m": rng.uniform(0, 30, len(ids)),
            "dist_nearest_transit_m": rng.uniform(50, 900, len(ids))}
@@ -155,6 +186,8 @@ def _make_project(tmp_path, monkeypatch):
         st = [t0 + timedelta(seconds=int(x)) for x in rng.uniform(0, (t1 - t0).total_seconds() - 4000, n)]
         en = [s + timedelta(minutes=int(d)) for s, d in zip(st, rng.integers(5, 60, n))]
         a, b = rng.choice(good, n), rng.choice(good, n)
+        if ym >= "202504":  # S11 was re-issued as S11b
+            a, b = np.where(a == "S11", "S11b", a), np.where(b == "S11", "S11b", b)
         rows = [(f"{ym}-{i}", s, e, x, z) for i, (s, e, x, z) in enumerate(zip(st, en, a, b))]
         rows += [(f"{ym}-0", st[0], en[0], a[0], b[0])]                                   # duplicate
         rows += [(f"{ym}-w", t0 - timedelta(hours=3), t0 + timedelta(minutes=5), "S0", "S1")]  # wrong month
@@ -186,9 +219,11 @@ def test_pipeline_end_to_end(tmp_path, monkeypatch):
     meta = json.loads((out / "meta.json").read_text())
     counts, mask = np.load(out / "counts.npy"), np.load(out / "open_mask.npy")
     nodes = pl.read_parquet(out / "stations.parquet")
-    assert nodes["station_id"].to_list() == sorted(good) and meta["n_nodes"] == 12   # T1, M1 flagged; I1 inactive
+    got = set(nodes["station_id"].to_list())
+    assert meta["n_nodes"] == 12 and len(got & {"S11", "S11b"}) == 1 and got - {"S11", "S11b"} == set(good) - {"S11"}
+    # T1, M1 flagged; I1 inactive; S11/S11b merged into one physical station (otherwise neither passes the filter)
     assert counts.shape == (17544, 12, 2) and mask.shape == (17544, 12) and counts.dtype == np.uint16
-    ref = sp.filter(pl.col("station_id").is_in(good))
+    ref = sp.filter(pl.col("station_id").is_in(nodes["station_id"].to_list()))
     assert int(counts[:, :, 0].sum()) == int(ref["n_out"].sum()) and int(counts[:, :, 1].sum()) == int(ref["n_in"].sum())
     tv = np.load(out / "time_valid.npy")
     assert (~tv).sum() == 4 and not mask[~tv].any() and mask[tv].mean() > 0.95

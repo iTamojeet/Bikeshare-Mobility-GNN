@@ -6,3 +6,4 @@ pytest
 numpy
 scipy
 overturemaps
+scikit-learn

@@ -28,10 +28,17 @@ def od_flows(city: str, st: pl.DataFrame) -> pl.DataFrame:
     eligible = st.filter(~pl.col("spatial_holdout"))["station_id"].to_list()
     last_month = int(f"{cfg.TRAIN_END.year}{cfg.TRAIN_END.month:02d}")  # first month NOT in training
     parts = []
+    map_path = cfg.PROCESSED / city / "station_id_map.parquet"
+    replace = {}
+    if map_path.exists():
+        m = pl.read_parquet(map_path).filter(pl.col("canonical_id") != pl.col("station_id"))
+        replace = dict(zip(m["station_id"], m["canonical_id"]))
     for f in sorted((cfg.INTERIM_TRIPS / city).glob("*.parquet")):
         if int(f.stem) >= last_month:
             continue
         df = pl.read_parquet(f, columns=["start_time", "start_station_id", "end_station_id"])
+        if replace:
+            df = df.with_columns(pl.col("start_station_id").replace(replace), pl.col("end_station_id").replace(replace))
         parts.append(df.filter((pl.col("start_time") < cfg.TRAIN_END) & pl.col("start_station_id").is_in(eligible)
                                & pl.col("end_station_id").is_in(eligible)
                                & (pl.col("start_station_id") != pl.col("end_station_id")))

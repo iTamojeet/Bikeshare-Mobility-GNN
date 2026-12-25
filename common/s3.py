@@ -80,24 +80,44 @@ def _zip_ok(path: Path) -> bool:
         return False
 
 
-def download_file(url: str, dest: Path, expected_size: int | None = None) -> str:
-    """Download to dest atomically. Returns 'skipped' or 'downloaded'."""
+def download_file(url: str, dest: Path, expected_size: int | None = None, max_attempts: int = 10,
+                  verify_zip: bool = True) -> str:
+    """Resumable atomic download (HTTP Range). Returns 'skipped' or 'downloaded'."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and (expected_size is None or dest.stat().st_size == expected_size) and _zip_ok(dest):
+    if dest.exists() and (expected_size is None or dest.stat().st_size == expected_size) \
+            and (not verify_zip or _zip_ok(dest)):
         return "skipped"
     part = dest.with_name(dest.name + ".part")
-    for attempt in range(3):
-        r = http_get(url, stream=True, timeout=300)
-        with open(part, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                f.write(chunk)
-        if expected_size is not None and part.stat().st_size != expected_size:
-            time.sleep(2 ** attempt)
+    for attempt in range(max_attempts):
+        have = part.stat().st_size if part.exists() else 0
+        if expected_size is not None and have > expected_size:
+            part.unlink()
+            have = 0
+        if expected_size is None or have < expected_size:
+            headers = dict(HEADERS)
+            if have:
+                headers["Range"] = f"bytes={have}-"
+            try:
+                with requests.get(url, headers=headers, stream=True, timeout=(30, 120)) as r:
+                    if r.status_code == 416:  # range not satisfiable: start over
+                        part.unlink(missing_ok=True)
+                        continue
+                    r.raise_for_status()
+                    mode = "ab" if (have and r.status_code == 206) else "wb"
+                    with open(part, mode) as f:
+                        for chunk in r.iter_content(chunk_size=1 << 20):
+                            f.write(chunk)
+            except (requests.RequestException, OSError) as e:
+                print(f"    retry {attempt + 1}/{max_attempts} ({type(e).__name__}); resuming from {part.stat().st_size / 1e6:.0f} MB"
+                      if part.exists() else f"    retry {attempt + 1}/{max_attempts} ({type(e).__name__})")
+                time.sleep(min(2 ** attempt, 30))
+                continue
+        size = part.stat().st_size if part.exists() else 0
+        if expected_size is not None and size != expected_size:
             continue
-        if not _zip_ok(part):
-            time.sleep(2 ** attempt)
+        if verify_zip and not _zip_ok(part):
+            part.unlink(missing_ok=True)
             continue
         part.replace(dest)
         return "downloaded"
-    part.unlink(missing_ok=True)
-    raise RuntimeError(f"Download failed integrity checks: {url}")
+    raise RuntimeError(f"Download failed after {max_attempts} attempts: {url}")
