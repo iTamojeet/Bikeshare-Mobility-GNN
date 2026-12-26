@@ -2,6 +2,7 @@
 .DS_Store
 data
 .pytest_cache
+__pycache__
 
 common/__pycache__
 
