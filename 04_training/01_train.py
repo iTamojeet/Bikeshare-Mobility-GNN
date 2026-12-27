@@ -4,6 +4,8 @@ Variants: --graphs none,distance,knn,flow,functional,composite,adaptive   --geo 
 Training uses non-held-out stations only (loss, graph, inputs of other stations); evaluation covers all stations.
 Output: results/stage4/<city>_models.csv, checkpoints/<city>_<variant>_s<seed>.pt, printed summary vs Stage 3 trees.
 Usage: caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance,adaptive --geo on --epochs 6 --steps 200
+caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance,adaptive --geo on --epochs 20 --steps 500 --hidden 64 --batch 16
+caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance,knn,flow,functional,composite,adaptive --geo on --seeds 0,1,2 --epochs 14 --steps 500 --hidden 64 --batch 16 && caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance --geo off --seeds 0,1,2 --epochs 14 --steps 500 --hidden 64 --batch 16
 """
 from __future__ import annotations
 
