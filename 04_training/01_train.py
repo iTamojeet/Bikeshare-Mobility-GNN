@@ -8,6 +8,8 @@ caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distan
 caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance,knn,flow,functional,composite,adaptive --geo on --seeds 0,1,2 --epochs 14 --steps 500 --hidden 64 --batch 16 && caffeinate -i python3 04_training/01_train.py --city boston --graphs none,distance --geo off --seeds 0,1,2 --epochs 14 --steps 500 --hidden 64 --batch 16
 python3 04_training/01_train.py --city nyc --graphs distance --geo on --epochs 1 --steps 40 --batch 8 --hidden 64
 caffeinate -i python3 04_training/01_train.py --city nyc --graphs none,distance,knn --geo on --seeds 0,1 --epochs 10 --steps 800 --batch 8 --hidden 64 && caffeinate -i python3 04_training/01_train.py --city nyc --graphs none,distance --geo off --seeds 0,1 --epochs 10 --steps 800 --batch 8 --hidden 64
+python3 04_training/01_train.py --city chicago --graphs none,distance --geo on --seeds 0 --epochs 14 --steps 500 --hidden 64 --batch 16
+python3 04_training/01_train.py --city dc --graphs none,distance --geo on --seeds 0 --epochs 14 --steps 500 --hidden 64 --batch 16
 """
 from __future__ import annotations
 
