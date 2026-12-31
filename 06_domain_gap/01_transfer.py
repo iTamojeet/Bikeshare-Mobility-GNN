@@ -34,7 +34,8 @@ def discover(source: str, variants: list[str] | None, seeds: list[int] | None) -
     return out
 
 
-def run_target(source: str, target: str, ckpts, dev, ft_days: list[int], ft_steps: int, ft_lr: float, log=print) -> pl.DataFrame:
+def run_target(source: str, target: str, ckpts, dev, ft_days: list[int], ft_steps: int, ft_lr: float, ft_modes: list[str],
+               log=print) -> pl.DataFrame:
     d = ek.load_city(target)
     td_src = sm.TensorData(d, dev, tr.norm_for(target, source, "source"))
     td_tgt = sm.TensorData(d, dev, tr.norm_for(target, source, "target"))
@@ -53,8 +54,9 @@ def run_target(source: str, target: str, ckpts, dev, ft_days: list[int], ft_step
         scale = tr.calibration_scale(td_tgt, lambda b: model(b, td_tgt.static, A_full, None))
         rows += tr.eval_test_rows(d, tr.scale_preds(p1, scale), name, {**extra, "experiment": "E2_calibrated"})
         for k in ft_days:
-            ft, A_ft = tr.finetune(model, td_tgt, graph, A_raw, k, steps=ft_steps, lr=ft_lr, seed=seed)
-            rows += tr.eval_test_rows(d, tr.predict_test(td_tgt, ft, A_ft), name, {**extra, "experiment": f"E3_finetune_{k}d"})
+            for mode in ft_modes:
+                ft, A_ft = tr.finetune(model, td_tgt, graph, A_raw, k, steps=ft_steps, lr=ft_lr, seed=seed, mode=mode)
+                rows += tr.eval_test_rows(d, tr.predict_test(td_tgt, ft, A_ft), name, {**extra, "experiment": f"E3_finetune_{k}d_{mode}"})
         log(f"  [{source}->{target}] {name}: done in {time.time() - t0:.0f}s (calibration scale out/in = {scale[0]:.2f}/{scale[1]:.2f})")
     return pl.DataFrame(rows)
 
@@ -65,7 +67,8 @@ def main() -> int:
     ap.add_argument("--targets", default="chicago,dc,boston")
     ap.add_argument("--variants")
     ap.add_argument("--seeds")
-    ap.add_argument("--ft-days", default="7,28")
+    ap.add_argument("--ft-days", default="7,28", help='comma list; "" skips fine-tuning')
+    ap.add_argument("--ft-modes", default="recent,spread")
     ap.add_argument("--ft-steps", type=int, default=300)
     ap.add_argument("--ft-lr", type=float, default=5e-4)
     ap.add_argument("--device")
@@ -79,12 +82,13 @@ def main() -> int:
     out = cfg.ROOT / "results" / "stage6"
     out.mkdir(parents=True, exist_ok=True)
     for target in args.targets.split(","):
-        df = run_target(args.source, target, ckpts, dev, [int(x) for x in args.ft_days.split(",")], args.ft_steps, args.ft_lr)
+        df = run_target(args.source, target, ckpts, dev, [int(x) for x in args.ft_days.split(",") if x], args.ft_steps, args.ft_lr,
+                        [m for m in args.ft_modes.split(",") if m])
         df.write_csv(out / f"transfer_{args.source}_to_{target}.csv")
         t = df.filter((pl.col("channel") == "out") & (pl.col("node_subset") == "all") & (pl.col("horizon") == 1))
         print(f"\n[{target}] outflow, h=1, all stations (mean over source models)")
         for r in t.group_by("experiment").agg(pl.col("mae").mean(), pl.col("bias").mean()).sort("experiment").iter_rows(named=True):
-            print(f"    {r['experiment']:20s} MAE {r['mae']:.3f}   demand bias (predicted/observed) {r['bias']:.2f}")
+            print(f"    {r['experiment']:24s} MAE {r['mae']:.3f}   demand bias (predicted/observed) {r['bias']:.2f}")
     return 0
 
 

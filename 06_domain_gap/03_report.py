@@ -16,7 +16,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config as cfg  # noqa: E402
 
-EXPERIMENTS = ["E0_zero_shot", "E1_target_norm", "E2_calibrated", "E3_finetune_7d", "E3_finetune_28d"]
+BASE_EXPERIMENTS = ["E0_zero_shot", "E1_target_norm", "E2_calibrated"]
 
 
 def ref_mae(path: Path, model: str, subset: str, channel: str) -> dict[int, float]:
@@ -51,7 +51,8 @@ def main() -> int:
         cells = lambda m, b=None: "".join(  # noqa: E731
             f"{m[h]:.3f} / {m[h] / snaive[h]:.2f}".ljust(14) + (f"/ {b[h]:.2f}" if b else "").ljust(17) if h in m and h in snaive else "-".ljust(31) for h in hs)
         print(f"    {'seasonal naive (target)':26s}" + cells(snaive))
-        for e in EXPERIMENTS:
+        found = df["experiment"].unique().to_list()
+        for e in BASE_EXPERIMENTS + sorted(x for x in found if x.startswith("E3")):
             g = df.filter((pl.col("variant") == args.variant) & (pl.col("experiment") == e))
             if g.height == 0:
                 continue
@@ -63,14 +64,14 @@ def main() -> int:
         if trees:
             print(f"    {'in-city trees':26s}" + cells(trees))
         print("  paired effect on transfer MAE (h=1, % change, mean over seeds; negative = better)")
-        for e in ("E1_target_norm", "E3_finetune_28d"):
+        for e in ("E0_zero_shot", "E1_target_norm", "E3_finetune_28d_spread"):
             for a_, b_ in (("distance_on", "none_on"), ("knn_on", "none_on"), ("none_off", "none_on"), ("distance_off", "distance_on")):
                 x = df.filter((pl.col("experiment") == e) & (pl.col("horizon") == 1) & pl.col("variant").is_in([a_, b_]))
                 p = x.pivot(on="variant", index="seed", values="mae") if x.height else None
                 if p is None or a_ not in p.columns or b_ not in p.columns:
                     continue
                 d = ((p[a_] - p[b_]) / p[b_] * 100)
-                print(f"    {e:18s} {a_:13s} vs {b_:13s} {d.mean():+.1f}%  ({int((d < 0).sum())}/{d.len()} seeds better)")
+                print(f"    {e:24s} {a_:13s} vs {b_:13s} {d.mean():+.1f}%  ({int((d < 0).sum())}/{d.len()} seeds better)")
     return 0
 
 

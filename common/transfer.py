@@ -52,8 +52,10 @@ def calibration_scale(td: sm.TensorData, forward_fn, days: int = 14, stride: int
 
 
 def finetune(model, td: sm.TensorData, graph: str, A_raw, days: int, steps: int = 300, lr: float = 5e-4, bs: int = 8,
-             seed: int = 0, eval_every: int = 50):
-    """Fine-tune a COPY of `model` on the last `days` of the target's training period (non-held-out stations only).
+             seed: int = 0, eval_every: int = 50, mode: str = "recent"):
+    """Fine-tune a COPY of `model` on `days` days of the target's training period (non-held-out stations only).
+    mode 'recent': the last `days` days before the validation period (seasonally close to validation, far from test).
+    mode 'spread': `days` days drawn at random across the whole training period (no seasonal bias).
     The validation period is used only to pick the best checkpoint."""
     d, dev, seen = td.d, td.device, td.seen
     model = copy.deepcopy(model)
@@ -66,7 +68,15 @@ def finetune(model, td: sm.TensorData, graph: str, A_raw, days: int, steps: int 
         A_train = sm.row_norm(A * seen[:, None].float() * seen[None, :].float())
     node_mask = seen if graph == "adaptive" else None
     hi = d.train_end - sm.H_OUT
-    lo = max(ek.LOOKBACK, hi - days * 24)
+    if mode == "recent":
+        pool = np.arange(max(ek.LOOKBACK, hi - days * 24), hi)
+    elif mode == "spread":
+        first_day, last_day = ek.LOOKBACK // 24 + 1, hi // 24
+        pick = np.random.default_rng(seed + 1000).choice(np.arange(first_day, last_day), size=min(days, last_day - first_day), replace=False)
+        pool = (pick[:, None] * 24 + np.arange(24)[None, :]).ravel()
+        pool = pool[(pool >= ek.LOOKBACK) & (pool < hi)]
+    else:
+        raise ValueError(f"unknown fine-tuning mode {mode}")
     val_t = torch.as_tensor(np.random.default_rng(0).integers(d.train_end - 1, d.val_end - sm.H_OUT, 64), device=dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
@@ -82,7 +92,7 @@ def finetune(model, td: sm.TensorData, graph: str, A_raw, days: int, steps: int 
     best, best_state = val_loss(), copy.deepcopy(model.state_dict())
     for step in range(1, steps + 1):
         model.train()
-        bt = td.batch(torch.as_tensor(rng.integers(lo, hi, bs), device=dev))
+        bt = td.batch(torch.as_tensor(rng.choice(pool, bs), device=dev))
         loss = sm.poisson_nll(model(bt, td.static, A_train, node_mask), bt["y"], bt["mask"] & seen[None, :, None])
         opt.zero_grad()
         loss.backward()
